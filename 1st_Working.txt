@@ -1,0 +1,194 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <SoftwareSerial.h>
+#include <Adafruit_Fingerprint.h>
+#include <FS.h>  // SPIFFS support
+
+// --- WiFi Credentials ---
+const char* ssid = "DORORO!";
+const char* password = "11223344";
+
+// --- Web Server ---
+ESP8266WebServer server(80);
+
+// --- Fingerprint Sensor (R307S) ---
+SoftwareSerial mySerial(4, 5); // RX=GPIO4 (D2), TX=GPIO5 (D1)
+Adafruit_Fingerprint finger(&mySerial);
+
+// --- Webpage HTML ---
+String htmlPage(String statusMsg = "") {
+  String page = "<!DOCTYPE html><html><head><title>ESP8266 + R307S</title></head><body>";
+  page += "<h2>ESP8266 + R307S Fingerprint</h2>";
+  page += "<button onclick=\"location.href='/capture'\">Capture Status</button><br><br>";
+  page += "<button onclick=\"document.getElementById('img').src='/finger.bmp?'+Date.now();\">Show Fingerprint Image</button><br><br>";
+  page += "<button onclick=\"location.href='/saved.bmp'\">View Last Saved Image</button><br><br>";
+  page += "<img id='img' src='' width='200' alt='Fingerprint Image'><br>";
+  if (statusMsg.length() > 0) {
+    page += "<h3>Status: " + statusMsg + "</h3>";
+  }
+  page += "</body></html>";
+  return page;
+}
+
+// --- Handle root ---
+void handleRoot() {
+  server.send(200, "text/html", htmlPage());
+}
+
+// --- Handle capture status ---
+void handleCapture() {
+  String msg;
+  int result = finger.getImage();
+
+  if (result == FINGERPRINT_OK) {
+    msg = "Image captured!";
+  } else if (result == FINGERPRINT_NOFINGER) {
+    msg = "No finger detected!";
+  } else if (result == FINGERPRINT_PACKETRECIEVEERR) {
+    msg = "Communication error!";
+  } else if (result == FINGERPRINT_IMAGEFAIL) {
+    msg = "Imaging error!";
+  } else {
+    msg = "Unknown error!";
+  }
+
+  server.send(200, "text/html", htmlPage(msg));
+}
+
+// --- Send UpImage command and stream directly to browser + save to SPIFFS ---
+bool sendUpImage(WiFiClient &client, File &file) {
+  uint8_t cmd[] = {0xEF,0x01,0xFF,0xFF,0xFF,0xFF,
+                   0x01,0x00,0x03,0x0A,0x00,0x0E};
+  mySerial.write(cmd, sizeof(cmd));
+
+  while (true) {
+    while (mySerial.available() < 9) {
+      delay(1);
+    }
+    uint8_t header[9];
+    mySerial.readBytes(header, 9);
+
+    uint16_t length = (header[7] << 8) | header[8];
+    length -= 2; // exclude checksum
+
+    uint8_t buf[length];
+    mySerial.readBytes(buf, length);
+
+    // Stream to browser
+    client.write(buf, length);
+    // Save to SPIFFS
+    if (file) file.write(buf, length);
+
+    if (header[6] == 0x08) break; // final packet
+  }
+  return true;
+}
+
+// --- Handle BMP streaming (and saving) ---
+void handleFingerBmp() {
+  WiFiClient client = server.client();
+
+  int width = 256;
+  int height = 288;
+  int rowSize = (width + 3) & ~3;
+  int imageSize = rowSize * height;
+  int fileSize = 54 + 1024 + imageSize;
+
+  // Open SPIFFS file for saving
+  File f = SPIFFS.open("/finger.bmp", "w");
+
+  // HTTP headers
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "image/bmp", "");
+
+  // BMP file header
+  uint8_t bmpHeader[54] = {
+    0x42, 0x4D,
+    (uint8_t)(fileSize), (uint8_t)(fileSize>>8), (uint8_t)(fileSize>>16), (uint8_t)(fileSize>>24),
+    0,0,0,0,
+    54+1024,0,0,0,
+    40,0,0,0,
+    (uint8_t)(width), (uint8_t)(width>>8), (uint8_t)(width>>16), (uint8_t)(width>>24),
+    (uint8_t)(height), (uint8_t)(height>>8), (uint8_t)(height>>16), (uint8_t)(height>>24),
+    1,0,
+    8,0,
+    0,0,0,0,
+    (uint8_t)(imageSize), (uint8_t)(imageSize>>8), (uint8_t)(imageSize>>16), (uint8_t)(imageSize>>24),
+    0x13,0x0B,0,0,
+    0x13,0x0B,0,0,
+    256,0,0,0,
+    0,0,0,0
+  };
+  client.write(bmpHeader, 54);
+  if (f) f.write(bmpHeader, 54);
+
+  // Grayscale palette
+  for (int i=0; i<256; i++) {
+    uint8_t entry[4] = { (uint8_t)i, (uint8_t)i, (uint8_t)i, 0 };
+    client.write(entry, 4);
+    if (f) f.write(entry, 4);
+  }
+
+  // Stream from sensor + save
+  if (sendUpImage(client, f)) {
+    Serial.println("Fingerprint image streamed & saved to SPIFFS");
+  } else {
+    Serial.println("Failed to get fingerprint image");
+  }
+
+  if (f) f.close();
+}
+
+// --- Serve last saved BMP file ---
+void handleSavedBmp() {
+  if (SPIFFS.exists("/finger.bmp")) {
+    File f = SPIFFS.open("/finger.bmp", "r");
+    server.streamFile(f, "image/bmp");
+    f.close();
+  } else {
+    server.send(404, "text/plain", "No saved fingerprint image found");
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  delay(1000);
+
+  // Init SPIFFS
+  if (!SPIFFS.begin()) {
+    Serial.println("Failed to mount SPIFFS!");
+  } else {
+    Serial.println("SPIFFS mounted.");
+  }
+
+  // WiFi connect
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  // Fingerprint sensor init
+  finger.begin(57600);
+  if (finger.verifyPassword()) {
+    Serial.println("Found R307S fingerprint sensor!");
+  } else {
+    Serial.println("Did not find fingerprint sensor :(");
+  }
+
+  // Web server routes
+  server.on("/", handleRoot);
+  server.on("/capture", handleCapture);
+  server.on("/finger.bmp", handleFingerBmp);
+  server.on("/saved.bmp", handleSavedBmp);
+  server.begin();
+  Serial.println("Web server started");
+}
+
+void loop() {
+  server.handleClient();
+}
